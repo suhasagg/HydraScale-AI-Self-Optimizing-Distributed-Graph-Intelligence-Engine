@@ -159,6 +159,10 @@ Only run larger scales with capacity planning, dedicated graph IDs, storage budg
 5. Publish commit SHA, HydraDB image digest, hardware, graph distribution and raw JSON.
 6. Upstream improvements require reproducible bottlenecks and approved issues.
 
+## Live integration and offline policy research
+
+Run `python3 bench/smoke.py` against a seeded, stable dedicated graph to verify all four typed read templates and fresh-read bypass. Use `python3 bench/policy_replay.py trace.jsonl` to evaluate candidate admission thresholds on a chronological training split and held-out trace. This is offline research, not autonomous deployment or a measured latency improvement. See [validation protocol](docs/VALIDATION.md).
+
 ## Operations and security
 
 ![Deployment architecture](docs/images/deployment.svg)
