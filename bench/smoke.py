@@ -25,7 +25,7 @@ def main():
         if workload!="degree":
             params["limit"]=100
         direct=request(hydra+"/v1/graphs/"+graph+"/query",ht,
-            {"cell_id":cell,"query":query,"parameters":params},ns)
+            {"cell_id":cell,"query":query,"parameters":params,"consistency":"strong"},ns)
         if not direct["rows"]:
             raise RuntimeError("fixture is missing or empty")
         for mode in ("fresh","bounded_stale"):
