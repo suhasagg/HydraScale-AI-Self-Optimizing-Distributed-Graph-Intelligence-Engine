@@ -7,7 +7,7 @@
 
 ![Rust](https://img.shields.io/badge/Rust-2021-orange) ![HydraDB](https://img.shields.io/badge/HydraDB-HTTP-blue) ![CI](https://github.com/suhasagg/HydraScale-AI-Self-Optimizing-Distributed-Graph-Intelligence-Engine/actions/workflows/ci.yml/badge.svg)
 
-> Independent community project; not affiliated with or endorsed by HydraDB. This release implements an external gateway, not a fork of the database kernel. Live integration and performance targets are unverified until tested.
+> Independent community project; not affiliated with or endorsed by HydraDB. This release implements an external gateway, not a fork of the database kernel. Live integration and performance targets are unverified until the workflows pass.
 
 ## Vision
 
@@ -55,30 +55,30 @@ See [full system design](docs/DESIGN.md) for capacity, failure model, consistenc
 | --- | --- |
 | Real HydraDB API adapter | Implemented against upstream documented HTTP contract; live validation pending |
 | Read routing | Fixed one-, two-, three-hop and degree workload templates |
-| Adaptive admission | Second observation triggers cache admission; bounded key history |
+| Adaptive admission | Online shadow trials, opt-in promotion and rollback; bounded key history |
 | Graph result cache | FIFO capacity, monotonic TTL, generation-aware invalidation |
-| Prefetch | Opt-in explicit source-ID hints, at most two concurrent background jobs |
+| Prefetch | Opt-in hints and learned transitions, at most two concurrent background jobs |
 | Write batching | Optional fixed FOLLOWS edge batch, maximum 1024 |
 | Safety | Token auth, TLS upstream outside loopback, bounded input/output, no arbitrary Cypher |
 | Observability | Workload counters, cache hits, errors, EWMA upstream latency |
 | Benchmarking | Live A/B harness and streamed synthetic graph seeding |
 | Deployment | Docker build, Kubernetes example, CI and unit tests |
-| Kernel query planner / index advisor | Proposed, not implemented |
-| Distributed snapshot-aware traversal | Proposed, not implemented |
-| KV-cache optimization | Proposed, not implemented; graph cache is not LLM KV cache |
+| Learned planner and index advisor | Reference Rust snapshot planner and measured-input Python advisor; HydraDB kernel integration not implemented |
+| Parallel snapshot traversal | Rust threads and sharded local worker processes for immutable exports; live multi-cell snapshot execution not implemented |
+| KV-cache-aware context packing | Stable prefix, token budget and provider usage extraction; live inference savings not measured |
 | Billion-edge validation | Not performed |
 
 ## Adaptive policy
 
 ![Learning loop](docs/images/learning.svg)
 
-Admission on second observation reduces pollution from one-off reads. The key-history table is bounded; each workload tracks request count, upstream latency EWMA, errors and hits. Prefetch uses only explicit hints and is disabled by default. The gateway does not train an LLM or rewrite its own code. Future learned policies should be evaluated on held-out traces and promoted only after correctness and cost gates pass.
+Default admission on second observation reduces pollution from one-off reads. Online shadow policies compare thresholds 1, 2, 3 and 5 every 256 stale-tolerant requests. Opt-in promotion requires a 13-hit margin; a subsequent upstream failure rate above 5% with at least 20 attempts returns to threshold 2. Shadow hits are estimates, not live latency improvements. The key-history table is bounded; each workload tracks request count, upstream latency EWMA, errors and hits. Prefetch uses explicit hints or opt-in learned transition predictions and is disabled by default. The gateway does not train an LLM or rewrite its own code. Future learned policies should be evaluated on held-out traces and promoted only after correctness and cost gates pass.
 
 ## Consistency and mutation safety
 
 ![Mutation safety](docs/images/consistency.svg)
 
-Fresh is the default and always bypasses the cache. Bounded-stale explicitly accepts a previous result within the configured local TTL. This is not a global freshness guarantee for external writers, multiple replicas or time spent executing the original query. The cache age is measured from insertion, not from the graph commit. The gateway invalidates its local cache before and after writes and suppresses insertion during outstanding mutations. HydraDB retains snapshot and writer semantics. No automatic retries; timeout can mean unknown commit outcome.
+Fresh is the default, bypasses the cache and forwards HydraDB strong consistency. Causal reads bypass cache and can carry a singular bookmark; strong reads can also carry a bookmark. Bounded-stale explicitly accepts a previous result within the configured local TTL. This is not a global freshness guarantee for external writers, multiple replicas or time spent executing the original query. The cache age is measured from insertion, not from the graph commit. The gateway invalidates its local cache before and after writes and suppresses insertion during outstanding mutations. HydraDB retains snapshot and writer semantics. No automatic retries; timeout can mean unknown commit outcome.
 
 ## Quick start
 
@@ -115,6 +115,7 @@ The direct API uses `POST /v1/graphs/{graph_id}/query`, bearer token, `X-Graph-N
 | GET /readyz | Upstream public endpoint connectivity | No |
 | POST /v1/read | Typed graph workload | Bearer |
 | POST /v1/edges | Bounded edge upsert, disabled by default | Bearer |
+| POST /v1/reads | Parallel batch of 1–16 independent reads, not one shared snapshot | Bearer |
 | GET /v1/policy | Policy state and EWMA telemetry | Bearer |
 | GET /metrics | Prometheus-format counters | Bearer |
 
@@ -136,7 +137,7 @@ Write body: `{"rows":[{"src":1000000,"dst":1000001}]}`. Only enable writes for a
 python3 bench/run.py --requests 2000 --workers 8 --nodes 1000 --output results/benchmark.json
 ```
 
-Same seeded, read-only workload across direct HydraDB, fresh gateway and explicitly stale-tolerant gateway. A semantic precheck compares typed columns and rows before timing. Report p50, p95, p99, throughput, hits and errors. Warmup is explicit; sequential mode order can bias results, so repeat with controlled cold/hot states and independent trials before publication. Inspect upstream admin metrics separately. No fabricated charts or performance numbers.
+Same seeded, read-only workload across direct strong and causal HydraDB reads, fresh gateway and explicitly stale-tolerant gateway. A semantic precheck compares typed columns and rows before timing. Report p50, p95, p99, throughput, hits and errors. Warmup is explicit; sequential mode order can bias results, so repeat with controlled cold/hot states and independent trials before publication. Inspect upstream admin metrics separately. No fabricated charts or performance numbers.
 
 ### Proposed scale ladder (not executed)
 
@@ -179,6 +180,7 @@ The default server binds loopback. Docker exposes HTTP inside the container; ter
 | UPSTREAM_TIMEOUT_MS | 10000 |
 | MAX_CONCURRENCY | 32 |
 | ENABLE_PREFETCH / ENABLE_WRITES | false / false |
+| AUTO_TUNE / PREDICTIVE_PREFETCH | false / false |
 
 Cache max 2048 entries, 32 KiB serialized each; upstream payload max 1 MiB, inbound JSON max 128 KiB. Set memory limits for additional deserialization overhead. See [SECURITY.md](SECURITY.md) for threat boundaries. Metrics are per process and counters reset on restart. No multi-tenant isolation, distributed cache invalidation or full circuit breaker is claimed.
 
@@ -198,10 +200,30 @@ deploy/kubernetes.yaml      Sample deployment
 
 All graphics are local SVG assets with no JavaScript or external fonts. Animated SVGs have readable static content if animation is disabled by a viewer.
 
+## Advanced research implementations
+
+![Advanced optimization architecture](docs/images/advanced.svg)
+
+- `src/adaptive.rs`: online shadow admission, guarded opt-in policy promotion, rollback and bounded transition prediction.
+- `src/kernel.rs`: independent immutable adjacency kernel, serial and parallel plan alternatives, measured EWMA cost model and exact output equivalence checks. Run `cargo run --example kernel`. It is not installed into HydraDB's own query engine.
+- `research/snapshot.py`: hash-pinned shard manifests and local worker-process frontier expansion. Requires an operator-provided consistent export; no remote cluster or live cross-cell snapshot claim.
+- `research/index_advisor.py`: rank candidate indexes using measured scan/index/write costs under a byte budget; no schema mutations or unsupported DDL.
+- `research/object_cache.py`: versioned S3 object loader, SHA256 integrity checks, bounded LRU and learned prefetch for exported objects; not a SlateDB internal cache interceptor. Install boto3 to use the S3 adapter.
+- `research/context.py`: deterministic stable system prefix, evidence selection with caller-supplied tokenizer, prompt budget, and provider cached-token reporting. Install tiktoken for supported model tokenizers. This does not manipulate the LLM's internal KV cache.
+- `bench/scale.py`: explicit scale data loader with label-first batches, exact anchored count verification and raw JSON output.
+
+### Live integration and scale workflows
+
+[Live HydraDB integration](../../actions/workflows/live-hydradb.yml) starts the upstream Docker image, seeds a dedicated fixture, runs smoke and A/B checks. [Scale workflow](../../actions/workflows/scale.yml) requires an explicitly approved dedicated graph and configured self-hosted runner; no resources are provisioned automatically. Large tests are expensive and not yet run. Example after configuring a dedicated graph:
+
+```bash
+python3 bench/scale.py --edges 100000000 --confirm-dedicated-graph
+```
+
 ## Roadmap
 
 - **P0:** Validate against a running pinned HydraDB release and add integration and failure tests.
-- **P1:** Capture real workloads, evaluate online admission vs LRU/TinyLFU and size-aware policies; run shadow experiments.
+- **P1:** Validate online admission on real workloads and compare with LRU/TinyLFU and size-aware policies.
 - **P2:** Object-storage read telemetry, cache-prefetch experiments, index recommendations and maintainer-reviewed Rust kernel changes.
 - **P3:** Distributed snapshot-aware scheduling, fault injection, 100M/1B edge tests.
 - **P4:** Separate context packing and KV-cache-aware retrieval research for AI workloads.
