@@ -3,9 +3,9 @@
 
 **Self-optimizing graph workload gateway and performance research platform for HydraDB.**
 
-![Architecture](docs/images/architecture.svg)
+![System architecture](docs/graphics/01-system-architecture.svg)
 
-![Rust](https://img.shields.io/badge/Rust-2021-orange) ![HydraDB](https://img.shields.io/badge/HydraDB-HTTP-blue) ![CI](https://github.com/suhasagg/HydraScale-AI-Self-Optimizing-Distributed-Graph-Intelligence-Engine/actions/workflows/ci.yml/badge.svg)
+**Rust 2021 · HydraDB HTTP API · Adaptive optimization** — [Build and integration workflows](../../actions)
 
 > Independent community project; not affiliated with or endorsed by HydraDB. This release implements an external gateway, not a fork of the database kernel. Live integration and performance targets are unverified until the workflows pass.
 
@@ -23,27 +23,13 @@ The central hypothesis: repeated, explicitly stale-tolerant reads can avoid redu
 - [API](#api)
 - [Benchmarking](#benchmarking)
 - [Operations and security](#operations-and-security)
+- [Advanced research implementations](#advanced-research-implementations)
+- [Animated diagram gallery](#animated-diagram-gallery)
 - [Roadmap](#roadmap)
 
 ## Architecture
 
-![Query flow](docs/images/query-flow.svg)
-
-```mermaid
-flowchart LR
-    A[AI agents and applications] --> G[Authenticated Rust gateway]
-    G --> S[Bounded admission]
-    S --> T[Typed workload compiler]
-    T --> C{Consistency mode}
-    C -->|Fresh| H[HydraDB HTTP API]
-    C -->|Bounded stale| K[Local TTL cache]
-    K -->|Miss| H
-    K -->|Hit| R[Typed result]
-    H --> R
-    H --> O[Policy telemetry]
-    O --> K
-    H --> D[HydraDB storage and index tiers]
-```
+![Query routing and consistency branches](docs/graphics/02-query-routing.svg)
 
 The gateway selects a fixed parameterized Cypher template from a workload enum, preserving the requested hop range, ordering and limit. It does not attempt arbitrary query equivalence or cross-cell snapshot merging. Every miss contacts the configured graph and cell via the documented HTTP API. Typed cells, original bookmark and read epoch remain untouched. Cursor-bearing pages are returned but never cached; the current API does not implement cursor continuation.
 
@@ -70,15 +56,33 @@ See [full system design](docs/DESIGN.md) for capacity, failure model, consistenc
 
 ## Adaptive policy
 
-![Learning loop](docs/images/learning.svg)
+![Online shadow policy and rollback](docs/graphics/03-adaptive-policy.svg)
 
 Default admission on second observation reduces pollution from one-off reads. Online shadow policies compare thresholds 1, 2, 3 and 5 every 256 stale-tolerant requests. Opt-in promotion requires a 13-hit margin; a subsequent upstream failure rate above 5% with at least 20 attempts returns to threshold 2. Shadow hits are estimates, not live latency improvements. The key-history table is bounded; each workload tracks request count, upstream latency EWMA, errors and hits. Prefetch uses explicit hints or opt-in learned transition predictions and is disabled by default. The gateway does not train an LLM or rewrite its own code. Future learned policies should be evaluated on held-out traces and promoted only after correctness and cost gates pass.
 
+### Result-cache lifecycle
+
+![Result-cache identity, hit, miss, insertion and expiration](docs/graphics/08-cache-lifecycle.svg)
+
+The cache accepts only complete, bounded responses and preserves their original metadata. An independent local generation guards against caching across gateway-mediated writes.
+
+### Predictive graph prefetch
+
+![Transition learning and bounded prefetch execution](docs/graphics/09-predictive-prefetch.svg)
+
+The predictor uses observed successor keys rather than guessing graph queries; background fetches share the same upstream concurrency budget.
+
 ## Consistency and mutation safety
 
-![Mutation safety](docs/images/consistency.svg)
+![Mutation safety and cache invalidation](docs/graphics/04-mutation-safety.svg)
 
 Fresh is the default, bypasses the cache and forwards HydraDB strong consistency. Causal reads bypass cache and can carry a singular bookmark; strong reads can also carry a bookmark. Bounded-stale explicitly accepts a previous result within the configured local TTL. This is not a global freshness guarantee for external writers, multiple replicas or time spent executing the original query. The cache age is measured from insertion, not from the graph commit. The gateway invalidates its local cache before and after writes and suppresses insertion during outstanding mutations. HydraDB retains snapshot and writer semantics. No automatic retries; timeout can mean unknown commit outcome.
+
+### Strong, causal and bounded-stale reads
+
+![Three distinct read guarantees and their execution paths](docs/graphics/10-consistency-modes.svg)
+
+A causal bookmark is forwarded to HydraDB; bounded-stale cache responses cannot satisfy a bookmark. Batch requests contain independent reads rather than one distributed snapshot.
 
 ## Quick start
 
@@ -131,7 +135,7 @@ Write body: `{"rows":[{"src":1000000,"dst":1000001}]}`. Only enable writes for a
 
 ## Benchmarking
 
-![Benchmark methodology](docs/images/benchmark.svg)
+![Benchmark methodology](docs/graphics/05-benchmark-pipeline.svg)
 
 ```bash
 python3 bench/run.py --requests 2000 --workers 8 --nodes 1000 --output results/benchmark.json
@@ -140,6 +144,8 @@ python3 bench/run.py --requests 2000 --workers 8 --nodes 1000 --output results/b
 Same seeded, read-only workload across direct strong and causal HydraDB reads, fresh gateway and explicitly stale-tolerant gateway. A semantic precheck compares typed columns and rows before timing. Report p50, p95, p99, throughput, hits and errors. Warmup is explicit; sequential mode order can bias results, so repeat with controlled cold/hot states and independent trials before publication. Inspect upstream admin metrics separately. No fabricated charts or performance numbers.
 
 ### Proposed scale ladder (not executed)
+
+![Planned scale verification ladder; no benchmark results implied](docs/graphics/19-scale-ladder.svg)
 
 | Vertices | Degree | Submitted edge upserts |
 | ---: | ---: | ---: |
@@ -164,9 +170,15 @@ Only run larger scales with capacity planning, dedicated graph IDs, storage budg
 
 Run `python3 bench/smoke.py` against a seeded, stable dedicated graph to verify all four typed read templates and fresh-read bypass. Use `python3 bench/policy_replay.py trace.jsonl` to evaluate candidate admission thresholds on a chronological training split and held-out trace. This is offline research, not autonomous deployment or a measured latency improvement. See [validation protocol](docs/VALIDATION.md).
 
+### Live validation workflow
+
+![Disposable HydraDB fixture and live integration smoke tests](docs/graphics/18-live-validation.svg)
+
+The smoke workflow starts a local upstream instance, verifies readiness, launches the gateway, and checks typed results. The workflow is an executable validation path; a successful run has not been established.
+
 ## Operations and security
 
-![Deployment architecture](docs/images/deployment.svg)
+![Kubernetes deployment topology](docs/graphics/06-deployment.svg)
 
 The default server binds loopback. Docker exposes HTTP inside the container; terminate TLS at a trusted ingress, restrict network access, supply secrets externally, and point to an HTTPS HydraDB endpoint. Kubernetes sample disables cache for multi-replica deployment and uses an unprivileged user and read-only filesystem. Replace image and upstream placeholders. It is a starting manifest, not a complete production environment.
 
@@ -184,6 +196,14 @@ The default server binds loopback. Docker exposes HTTP inside the container; ter
 
 Cache max 2048 entries, 32 KiB serialized each; upstream payload max 1 MiB, inbound JSON max 128 KiB. Set memory limits for additional deserialization overhead. See [SECURITY.md](SECURITY.md) for threat boundaries. Metrics are per process and counters reset on restart. No multi-tenant isolation, distributed cache invalidation or full circuit breaker is claimed.
 
+### Backpressure and bounded failure handling
+
+![Authentication, concurrency admission, upstream limits and response validation](docs/graphics/16-backpressure.svg)
+
+### Observability and diagnostics
+
+![Gateway metrics, policy telemetry and separate HydraDB monitoring](docs/graphics/17-observability.svg)
+
 ## Repository layout
 
 ```text
@@ -198,11 +218,11 @@ deploy/kubernetes.yaml      Sample deployment
 .github/workflows/ci.yml    Build, tests and container check
 ```
 
-All graphics are local SVG assets with no JavaScript or external fonts. Animated SVGs have readable static content if animation is disabled by a viewer.
+The 20 primary diagrams are local static SVG assets with explicit intrinsic dimensions, matching viewBox, accessible titles and descriptions, and no JavaScript, external fonts or Mermaid runtime. Original animated SVGs are retained separately.
 
 ## Advanced research implementations
 
-![Advanced optimization architecture](docs/images/advanced.svg)
+![Independent research modules](docs/graphics/07-research-map.svg)
 
 - `src/adaptive.rs`: online shadow admission, guarded opt-in policy promotion, rollback and bounded transition prediction.
 - `src/kernel.rs`: independent immutable adjacency kernel, serial and parallel plan alternatives, measured EWMA cost model and exact output equivalence checks. Run `cargo run --example kernel`. It is not installed into HydraDB's own query engine.
@@ -212,6 +232,30 @@ All graphics are local SVG assets with no JavaScript or external fonts. Animated
 - `research/context.py`: deterministic stable system prefix, evidence selection with caller-supplied tokenizer, prompt budget, and provider cached-token reporting. Install tiktoken for supported model tokenizers. This does not manipulate the LLM's internal KV cache.
 - `bench/scale.py`: explicit scale data loader with label-first batches, exact anchored count verification and raw JSON output.
 
+### Learned graph execution planner
+
+![Reference learned planner and serial versus parallel execution](docs/graphics/12-learned-planner.svg)
+
+The reference Rust engine compares elapsed execution costs and checks identical output before recording plan observations. This is not a replacement for HydraDB's own planner.
+
+### Parallel immutable snapshot traversal
+
+![Hash-pinned graph shards and parallel local workers](docs/graphics/13-sharded-traversal.svg)
+
+### Predictive versioned object cache
+
+![Versioned S3 object reads, digest verification and prefetch](docs/graphics/14-object-cache.svg)
+
+### Index recommendations
+
+![Index cost model and operator approval boundary](docs/graphics/15-index-advisor.svg)
+
+### LLM KV-cache-aware context engineering
+
+![Stable prompt prefix and dynamic evidence packing](docs/graphics/11-kv-prefix.svg)
+
+A deterministic prefix can enable provider-side prefix caching where supported. The module does not control the provider's internal KV cache, and no inference cost savings have been measured.
+
 ### Live integration and scale workflows
 
 [Live HydraDB integration](../../actions/workflows/live-hydradb.yml) starts the upstream Docker image, seeds a dedicated fixture, runs smoke and A/B checks. [Scale workflow](../../actions/workflows/scale.yml) requires an explicitly approved dedicated graph and configured self-hosted runner; no resources are provisioned automatically. Large tests are expensive and not yet run. Example after configuring a dedicated graph:
@@ -220,7 +264,23 @@ All graphics are local SVG assets with no JavaScript or external fonts. Animated
 python3 bench/scale.py --edges 100000000 --confirm-dedicated-graph
 ```
 
+## Animated diagram gallery
+
+The original animated graphics are preserved. The primary diagrams above remain readable even on viewers that disable SVG animation. Open these local assets directly to view their motion where supported.
+
+| Animated diagram | Original asset |
+| --- | --- |
+| System architecture | [Open animation](docs/images/architecture.svg) |
+| Query execution | [Open animation](docs/images/query-flow.svg) |
+| Adaptive admission | [Open animation](docs/images/learning.svg) |
+| Benchmark pipeline | [Open animation](docs/images/benchmark.svg) |
+| Advanced optimization | [Open animation](docs/images/advanced.svg) |
+
+The original [mutation safety](docs/images/consistency.svg) and [deployment](docs/images/deployment.svg) illustrations also remain available.
+
 ## Roadmap
+
+![Engineering milestones and remaining upstream validation](docs/graphics/20-roadmap.svg)
 
 - **P0:** Validate against a running pinned HydraDB release and add integration and failure tests.
 - **P1:** Validate online admission on real workloads and compare with LRU/TinyLFU and size-aware policies.
