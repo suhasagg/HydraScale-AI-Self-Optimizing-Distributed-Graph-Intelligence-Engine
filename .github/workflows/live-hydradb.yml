@@ -1,0 +1,21 @@
+name: Live HydraDB integration
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: bash scripts/live-ci.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: live-results
+          path: results/
+          if-no-files-found: ignore
