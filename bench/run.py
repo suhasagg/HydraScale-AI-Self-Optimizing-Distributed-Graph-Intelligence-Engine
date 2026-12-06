@@ -57,20 +57,20 @@ def main():
     ids = [args.offset + rng.randrange(hot if rng.random()<0.8 else args.nodes) for _ in range(args.requests)]
     def call(mode, src):
         begin = time.perf_counter()
-        if mode == "direct":
-            value = request(direct, ht, {"cell_id":cell,"query":QUERY,"parameters":{"src":src,"limit":100}}, ns)
+        if mode in ("direct_strong","direct_causal"):
+            value = request(direct, ht, {"cell_id":cell,"query":QUERY,"parameters":{"src":src,"limit":100},"consistency":"strong" if mode=="direct_strong" else "causal"}, ns)
         else:
             value = request(gateway+"/v1/read",gt,{"workload":"neighbors","src":src,"limit":100,
                 "consistency":"fresh" if mode=="fresh" else "bounded_stale"})
         return (time.perf_counter()-begin)*1000, value
     # Stable dataset required. Validate direct vs both gateway modes before timing.
     for src in sorted(set(ids[:min(50,len(ids))])):
-        expected = semantic(call("direct",src)[1])
+        expected = semantic(call("direct_strong",src)[1])
         for mode in ("fresh","cached"):
             if semantic(call(mode,src)[1]) != expected:
                 raise RuntimeError("semantic mismatch before benchmark")
     summary = {}
-    for mode in ("direct","fresh","cached"):
+    for mode in ("direct_strong","direct_causal","fresh","cached"):
         for src in ids[:args.warmup]:
             call(mode,src)
         start = time.perf_counter()
