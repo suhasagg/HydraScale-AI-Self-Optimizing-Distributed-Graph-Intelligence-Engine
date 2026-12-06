@@ -1,0 +1,57 @@
+# Supply hydrascale-secrets externally; replace upstream and image before applying.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hydrascale
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: hydrascale}
+  template:
+    metadata:
+      labels: {app: hydrascale}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+      - name: gateway
+        image: hydrascale:local
+        imagePullPolicy: IfNotPresent
+        ports:
+        - {name: http, containerPort: 8080}
+        env:
+        - {name: BIND, value: "0.0.0.0:8080"}
+        - {name: HYDRA_URL, value: "https://hydradb.example.invalid:8443"}
+        - {name: CACHE_ENTRIES, value: "0"}
+        envFrom:
+        - secretRef: {name: hydrascale-secrets}
+        readinessProbe:
+          httpGet: {path: /readyz, port: http}
+        livenessProbe:
+          httpGet: {path: /healthz, port: http}
+        resources:
+          requests: {cpu: 100m, memory: 128Mi}
+          limits: {cpu: "2", memory: 512Mi}
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: ["ALL"]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: hydrascale}
+spec:
+  selector: {app: hydrascale}
+  ports:
+  - {name: http, port: 8080, targetPort: http}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: hydrascale}
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels: {app: hydrascale}

@@ -1,0 +1,211 @@
+
+# HydraScale AI
+
+**Self-optimizing graph workload gateway and performance research platform for HydraDB.**
+
+![Architecture](docs/images/architecture.svg)
+
+![Rust](https://img.shields.io/badge/Rust-2021-orange) ![HydraDB](https://img.shields.io/badge/HydraDB-HTTP-blue) ![CI](https://github.com/suhasagg/HydraScale-AI-Self-Optimizing-Distributed-Graph-Intelligence-Engine/actions/workflows/ci.yml/badge.svg)
+
+> Independent community project; not affiliated with or endorsed by HydraDB. This release implements an external gateway, not a fork of the database kernel. Live integration and performance targets are unverified until tested.
+
+## Vision
+
+AI agent memory, GraphRAG, code dependency graphs and knowledge retrieval produce skewed, repetitive and multi-hop graph workloads. Object-store-native databases offer durable storage and elastic compute, but optimizing query locality and cost without changing query semantics requires careful measurement. HydraScale is an experiment in making the workload layer adaptive while HydraDB retains authority over consistency and storage.
+
+The central hypothesis: repeated, explicitly stale-tolerant reads can avoid redundant upstream queries, and workload telemetry can guide future optimizations. This is not a claim of superior throughput or lower object-store cost without measured evidence.
+
+## Contents
+
+- [Architecture](#architecture)
+- [Implemented capabilities](#implemented-capabilities)
+- [Quick start](#quick-start)
+- [API](#api)
+- [Benchmarking](#benchmarking)
+- [Operations and security](#operations-and-security)
+- [Roadmap](#roadmap)
+
+## Architecture
+
+![Query flow](docs/images/query-flow.svg)
+
+```mermaid
+flowchart LR
+    A[AI agents and applications] --> G[Authenticated Rust gateway]
+    G --> S[Bounded admission]
+    S --> T[Typed workload compiler]
+    T --> C{Consistency mode}
+    C -->|Fresh| H[HydraDB HTTP API]
+    C -->|Bounded stale| K[Local TTL cache]
+    K -->|Miss| H
+    K -->|Hit| R[Typed result]
+    H --> R
+    H --> O[Policy telemetry]
+    O --> K
+    H --> D[HydraDB storage and index tiers]
+```
+
+The gateway selects a fixed parameterized Cypher template from a workload enum, preserving the requested hop range, ordering and limit. It does not attempt arbitrary query equivalence or cross-cell snapshot merging. Every miss contacts the configured graph and cell via the documented HTTP API. Typed cells, original bookmark and read epoch remain untouched. Cursor-bearing pages are returned but never cached; the current API does not implement cursor continuation.
+
+See [full system design](docs/DESIGN.md) for capacity, failure model, consistency and architecture decisions.
+
+## Implemented capabilities
+
+| Capability | Status and mechanism |
+| --- | --- |
+| Real HydraDB API adapter | Implemented against upstream documented HTTP contract; live validation pending |
+| Read routing | Fixed one-, two-, three-hop and degree workload templates |
+| Adaptive admission | Second observation triggers cache admission; bounded key history |
+| Graph result cache | FIFO capacity, monotonic TTL, generation-aware invalidation |
+| Prefetch | Opt-in explicit source-ID hints, at most two concurrent background jobs |
+| Write batching | Optional fixed FOLLOWS edge batch, maximum 1024 |
+| Safety | Token auth, TLS upstream outside loopback, bounded input/output, no arbitrary Cypher |
+| Observability | Workload counters, cache hits, errors, EWMA upstream latency |
+| Benchmarking | Live A/B harness and streamed synthetic graph seeding |
+| Deployment | Docker build, Kubernetes example, CI and unit tests |
+| Kernel query planner / index advisor | Proposed, not implemented |
+| Distributed snapshot-aware traversal | Proposed, not implemented |
+| KV-cache optimization | Proposed, not implemented; graph cache is not LLM KV cache |
+| Billion-edge validation | Not performed |
+
+## Adaptive policy
+
+![Learning loop](docs/images/learning.svg)
+
+Admission on second observation reduces pollution from one-off reads. The key-history table is bounded; each workload tracks request count, upstream latency EWMA, errors and hits. Prefetch uses only explicit hints and is disabled by default. The gateway does not train an LLM or rewrite its own code. Future learned policies should be evaluated on held-out traces and promoted only after correctness and cost gates pass.
+
+## Consistency and mutation safety
+
+![Mutation safety](docs/images/consistency.svg)
+
+Fresh is the default and always bypasses the cache. Bounded-stale explicitly accepts a previous result within the configured local TTL. This is not a global freshness guarantee for external writers, multiple replicas or time spent executing the original query. The cache age is measured from insertion, not from the graph commit. The gateway invalidates its local cache before and after writes and suppresses insertion during outstanding mutations. HydraDB retains snapshot and writer semantics. No automatic retries; timeout can mean unknown commit outcome.
+
+## Quick start
+
+1. Start a dedicated HydraDB local instance using its [official Docker instructions](https://github.com/hydra-db/hydradb#run-with-docker). Do not point benchmarks at production.
+2. Configure credentials and build with Rust.
+
+```bash
+cp .env.example .env
+# Edit .env with your HydraDB token and a random gateway token.
+set -a; source .env; set +a
+cargo test
+cargo run --release
+```
+
+In a separate terminal load the same environment and seed a dedicated graph:
+
+```bash
+set -a; source .env; set +a
+python3 bench/seed.py --nodes 1000 --degree 10 --confirm-dedicated-graph
+curl -fsS http://127.0.0.1:8080/readyz
+curl -fsS http://127.0.0.1:8080/v1/read \
+  -H "Authorization: Bearer $GATEWAY_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"workload":"neighbors","src":1000000,"limit":100,"consistency":"fresh"}'
+```
+
+The direct API uses `POST /v1/graphs/{graph_id}/query`, bearer token, `X-Graph-Namespace` and mandatory `cell_id`. See [HydraDB usage documentation](https://github.com/hydra-db/hydradb/blob/main/USING-HYDRADB.md).
+
+## API
+
+| Endpoint | Purpose | Auth |
+| --- | --- | --- |
+| GET /healthz | Process liveness | No |
+| GET /readyz | Upstream public endpoint connectivity | No |
+| POST /v1/read | Typed graph workload | Bearer |
+| POST /v1/edges | Bounded edge upsert, disabled by default | Bearer |
+| GET /v1/policy | Policy state and EWMA telemetry | Bearer |
+| GET /metrics | Prometheus-format counters | Bearer |
+
+Read workload values: `neighbors`, `two_hop`, `three_hop`, `degree`. Source is a nonnegative signed-64-bit-compatible integer. Limit 1–500 (degree ignores limit). Two/three-hop workloads return distinct reachable endpoints including cycles; they are not shortest-path queries. Cache keys include workload, source and limit. Example explicit stale read with hints:
+
+```json
+{"workload":"two_hop","src":1000000,"limit":100,"consistency":"bounded_stale","prefetch":[1000001,1000002]}
+```
+
+Response envelope: `source` (cache/upstream), `cache_age_ms`, and `data` (original HydraDB response). No claim that a cached query ID is a new upstream execution.
+
+Write body: `{"rows":[{"src":1000000,"dst":1000001}]}`. Only enable writes for authorized graph operators. No client-supplied query strings or arbitrary labels.
+
+## Benchmarking
+
+![Benchmark methodology](docs/images/benchmark.svg)
+
+```bash
+python3 bench/run.py --requests 2000 --workers 8 --nodes 1000 --output results/benchmark.json
+```
+
+Same seeded, read-only workload across direct HydraDB, fresh gateway and explicitly stale-tolerant gateway. A semantic precheck compares typed columns and rows before timing. Report p50, p95, p99, throughput, hits and errors. Warmup is explicit; sequential mode order can bias results, so repeat with controlled cold/hot states and independent trials before publication. Inspect upstream admin metrics separately. No fabricated charts or performance numbers.
+
+### Proposed scale ladder (not executed)
+
+| Vertices | Degree | Submitted edge upserts |
+| ---: | ---: | ---: |
+| 1,000 | 10 | 10,000 |
+| 100,000 | 10 | 1,000,000 |
+| 1,000,000 | 10 | 10,000,000 |
+| 10,000,000 | 10 | 100,000,000 |
+| 100,000,000 | 10 | 1,000,000,000 |
+
+Only run larger scales with capacity planning, dedicated graph IDs, storage budgets, independent verification of edge counts and explicit operator approval. The generator streams batches, but the benchmark runner is intended for moderate request counts.
+
+### Evaluation gates
+
+1. Exact typed result equivalence on a stable graph.
+2. No silent loss of errors, cursor pages or mutation outcomes.
+3. Measure p95/p99, successful requests/sec and upstream resource use.
+4. Compare equal semantics; stale-cache results must not be marketed as strong-read speedups.
+5. Publish commit SHA, HydraDB image digest, hardware, graph distribution and raw JSON.
+6. Upstream improvements require reproducible bottlenecks and approved issues.
+
+## Operations and security
+
+![Deployment architecture](docs/images/deployment.svg)
+
+The default server binds loopback. Docker exposes HTTP inside the container; terminate TLS at a trusted ingress, restrict network access, supply secrets externally, and point to an HTTPS HydraDB endpoint. Kubernetes sample disables cache for multi-replica deployment and uses an unprivileged user and read-only filesystem. Replace image and upstream placeholders. It is a starting manifest, not a complete production environment.
+
+| Environment | Default |
+| --- | --- |
+| HYDRA_URL | http://127.0.0.1:8443 |
+| HYDRA_NAMESPACE / GRAPH / CELL | default / default / cell-0 |
+| GATEWAY_TOKEN / HYDRA_TOKEN | Required |
+| CACHE_ENTRIES | 512 |
+| CACHE_TTL_MS | 3000 |
+| UPSTREAM_TIMEOUT_MS | 10000 |
+| MAX_CONCURRENCY | 32 |
+| ENABLE_PREFETCH / ENABLE_WRITES | false / false |
+
+Cache max 2048 entries, 32 KiB serialized each; upstream payload max 1 MiB, inbound JSON max 128 KiB. Set memory limits for additional deserialization overhead. See [SECURITY.md](SECURITY.md) for threat boundaries. Metrics are per process and counters reset on restart. No multi-tenant isolation, distributed cache invalidation or full circuit breaker is claimed.
+
+## Repository layout
+
+```text
+src/lib.rs                  API, cache, policy, client, unit tests
+src/main.rs                 Runtime configuration and graceful shutdown
+bench/seed.py               Streaming idempotent edge batches
+bench/run.py                Direct/fresh/cached benchmark
+tests/                      Benchmark helper tests
+docs/DESIGN.md              Design and correctness invariants
+docs/images/                Static and animated SVG graphics
+deploy/kubernetes.yaml      Sample deployment
+.github/workflows/ci.yml    Build, tests and container check
+```
+
+All graphics are local SVG assets with no JavaScript or external fonts. Animated SVGs have readable static content if animation is disabled by a viewer.
+
+## Roadmap
+
+- **P0:** Validate against a running pinned HydraDB release and add integration and failure tests.
+- **P1:** Capture real workloads, evaluate online admission vs LRU/TinyLFU and size-aware policies; run shadow experiments.
+- **P2:** Object-storage read telemetry, cache-prefetch experiments, index recommendations and maintainer-reviewed Rust kernel changes.
+- **P3:** Distributed snapshot-aware scheduling, fault injection, 100M/1B edge tests.
+- **P4:** Separate context packing and KV-cache-aware retrieval research for AI workloads.
+
+## Upstream references
+
+- [HydraDB core](https://github.com/hydra-db/hydradb)
+- [HydraDB architecture](https://github.com/hydra-db/hydradb/blob/main/architecture.md)
+- [HydraDB benchmark](https://github.com/hydra-db/benchmark)
+
+This repository is independent; upstream HydraDB has its own license and contribution rules. No performance claims or upstream endorsements are implied.
