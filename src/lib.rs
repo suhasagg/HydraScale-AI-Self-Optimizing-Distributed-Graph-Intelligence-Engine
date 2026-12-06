@@ -1,3 +1,6 @@
+mod adaptive;
+pub mod kernel;
+use adaptive::{Adaptive,Predictor};
 use axum::{
     extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
@@ -15,7 +18,7 @@ use std::{
 use subtle::ConstantTimeEq;
 use tokio::sync::{Semaphore, OwnedSemaphorePermit};
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, Hash, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Hash, Eq, PartialEq, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
 pub enum Workload { Neighbors, TwoHop, ThreeHop, Degree }
 impl Workload {
@@ -30,7 +33,7 @@ impl Workload {
 }
 #[derive(Clone, Copy, Debug, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "snake_case")]
-pub enum Consistency { #[default] Fresh, BoundedStale }
+pub enum Consistency { #[default] Fresh, Causal, BoundedStale }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +46,8 @@ pub struct ReadRequest {
     pub consistency: Consistency,
     #[serde(default)]
     pub prefetch: Vec<u64>,
+    #[serde(default)]
+    pub bookmark: Option<String>,
 }
 fn default_limit() -> u32 { 100 }
 impl ReadRequest {
@@ -50,15 +55,18 @@ impl ReadRequest {
         self.src <= i64::MAX as u64 && (1..=500).contains(&self.limit)
             && self.prefetch.len() <= 4 && self.prefetch.iter().all(|x| *x <= i64::MAX as u64)
             && (self.prefetch.is_empty() || self.consistency == Consistency::BoundedStale)
+            && self.bookmark.as_ref().map_or(true,|b| !b.is_empty() && b.len()<=4096 && self.consistency!=Consistency::BoundedStale)
     }
     fn key(&self) -> Key { Key(self.workload, self.src, self.limit) }
     fn body(&self, cell: &str) -> Value {
         let params = if self.workload == Workload::Degree { json!({"src":self.src}) }
         else { json!({"src":self.src,"limit":self.limit}) };
-        json!({"cell_id":cell,"query":self.workload.query(),"parameters":params})
+        let mut body=json!({"cell_id":cell,"query":self.workload.query(),"parameters":params,"consistency":if self.consistency==Consistency::Fresh {"strong"}else{"causal"}});
+        if let Some(b)=&self.bookmark{body["bookmark"]=json!(b);}
+        body
     }
 }
-#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, Hash, PartialEq, Eq, Debug, Ord, PartialOrd)]
 struct Key(Workload, u64, u32);
 struct Entry { value: Value, at: Instant, generation: u64 }
 struct Cache { map: HashMap<Key, Entry>, fifo: VecDeque<Key>, capacity: usize, ttl: Duration }
@@ -88,14 +96,14 @@ struct Stats { requests: u64, upstream: u64, hits: u64, errors: u64, prefetches:
 #[derive(Default)]
 struct Policy { stats: HashMap<Workload, Stats>, seen: HashMap<Key,u32> }
 impl Policy {
-    fn observe(&mut self, k: Key) -> bool {
+    fn observe(&mut self, k: Key) -> u32 {
         if self.seen.len() >= 8192 && !self.seen.contains_key(&k) { self.seen.clear(); }
         let n = self.seen.entry(k).or_default();
         *n = n.saturating_add(1);
-        let recurring = *n >= 2;
+        let count = *n;
         let s = self.stats.entry(k.0).or_default();
         s.requests += 1;
-        recurring
+        count
     }
     fn record(&mut self, w: Workload, ms: f64, ok: bool, prefetch: bool) {
         let s = self.stats.entry(w).or_default();
@@ -134,6 +142,7 @@ impl Config {
 pub struct App {
     cfg: Config, client: reqwest::Client, cache: Mutex<Cache>, policy: Mutex<Policy>,
     generation: AtomicU64, inflight_writes: AtomicU64,
+    adaptive: Mutex<Adaptive<Key>>, predictor: Mutex<Predictor<Key>>, predictive_prefetch: bool,
     slots: Arc<Semaphore>, background: Arc<Semaphore>, rejected: AtomicU64,
 }
 type Shared = Arc<App>;
@@ -154,9 +163,10 @@ pub fn router(cfg: Config) -> Result<Router,String> {
     let a = Arc::new(App { cache: Mutex::new(Cache::new(cfg.cache_entries,cfg.ttl)),
         policy: Mutex::new(Policy::default()), generation: AtomicU64::new(0),
         inflight_writes: AtomicU64::new(0), slots: Arc::new(Semaphore::new(cfg.concurrency)),
-        background: Arc::new(Semaphore::new(2)), rejected: AtomicU64::new(0), cfg, client });
+        background: Arc::new(Semaphore::new(2)), rejected: AtomicU64::new(0),
+        adaptive: Mutex::new(Adaptive::new(std::env::var("AUTO_TUNE").as_deref()==Ok("true"),cfg.cache_entries,cfg.ttl)), predictor: Mutex::new(Predictor::new()), predictive_prefetch:std::env::var("PREDICTIVE_PREFETCH").as_deref()==Ok("true"), cfg, client });
     Ok(Router::new().route("/healthz",get(health)).route("/readyz",get(ready))
-        .route("/v1/read",post(read)).route("/v1/edges",post(write))
+        .route("/v1/read",post(read)).route("/v1/reads",post(batch_read)).route("/v1/edges",post(write))
         .route("/v1/policy",get(policy)).route("/metrics",get(metrics))
         .layer(DefaultBodyLimit::max(128*1024)).with_state(a))
 }
@@ -206,6 +216,7 @@ async fn fetch(a:&App,r:&ReadRequest,recurring:bool,prefetch:bool)->Result<Value
     let started=Instant::now();
     let result=upstream(a,r.body(&a.cfg.cell)).await;
     a.policy.lock().unwrap().record(r.workload,started.elapsed().as_secs_f64()*1000.0,result.is_ok(),prefetch);
+    if !prefetch && r.consistency==Consistency::BoundedStale {a.adaptive.lock().unwrap().outcome(result.is_ok());}
     if let Ok(v)=&result{
         if recurring && r.consistency==Consistency::BoundedStale && cacheable(v) {
             let mut c=a.cache.lock().unwrap();
@@ -219,7 +230,14 @@ async fn fetch(a:&App,r:&ReadRequest,recurring:bool,prefetch:bool)->Result<Value
 async fn read(State(a):State<Shared>,headers:HeaderMap,Json(r):Json<ReadRequest>)->Result<Json<Value>,ApiError>{
     authorize(&a,&headers)?;
     if !r.valid(){return Err(ApiError(StatusCode::BAD_REQUEST,"invalid read limits"));}
-    let recurring=a.policy.lock().unwrap().observe(r.key());
+    let count=a.policy.lock().unwrap().observe(r.key());
+    let recurring=if r.consistency==Consistency::BoundedStale {
+        let mut adapt=a.adaptive.lock().unwrap(); adapt.observe(r.key(),count); count>=adapt.threshold
+    }else{false};
+    let mut predicted=Vec::new();
+    if r.consistency==Consistency::BoundedStale && a.predictive_prefetch {
+        let mut p=a.predictor.lock().unwrap();p.observe(r.key());predicted=p.predict(r.key());
+    }
     if r.consistency==Consistency::BoundedStale && a.inflight_writes.load(Ordering::SeqCst)==0{
         let hit=a.cache.lock().unwrap().get(r.key(),a.generation.load(Ordering::SeqCst));
         if let Some((v,age))=hit{
@@ -230,9 +248,11 @@ async fn read(State(a):State<Shared>,headers:HeaderMap,Json(r):Json<ReadRequest>
     let v=fetch(&a,&r,recurring,false).await?;
     if a.cfg.prefetch_enabled && recurring && r.consistency==Consistency::BoundedStale {
         // Explicit caller hints only; no speculative arbitrary Cypher.
-        for id in r.prefetch.iter().copied().filter(|x|*x!=r.src){
+        let mut candidates=r.prefetch.iter().map(|id|Key(r.workload,*id,r.limit)).collect::<Vec<_>>();
+        candidates.extend(predicted);candidates.sort();candidates.dedup();
+        for k in candidates.into_iter().filter(|x|*x!=r.key()).take(4){
             if let Ok(bg)=a.background.clone().try_acquire_owned(){
-                let a2=a.clone(); let mut next=r.clone(); next.src=id; next.prefetch.clear();
+                let a2=a.clone(); let mut next=r.clone(); next.workload=k.0; next.src=k.1;next.limit=k.2; next.prefetch.clear();
                 tokio::spawn(async move{
                     let _bg=bg;
                     let present=a2.cache.lock().unwrap().get(next.key(),a2.generation.load(Ordering::SeqCst)).is_some();
@@ -242,6 +262,27 @@ async fn read(State(a):State<Shared>,headers:HeaderMap,Json(r):Json<ReadRequest>
         }
     }
     Ok(Json(json!({"source":"upstream","cache_age_ms":0,"data":v})))
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadBatch{reads:Vec<ReadRequest>}
+async fn batch_read(State(a):State<Shared>,h:HeaderMap,Json(b):Json<ReadBatch>)->Result<Json<Value>,ApiError>{
+    authorize(&a,&h)?;
+    if b.reads.is_empty()||b.reads.len()>16||b.reads.iter().any(|r|!r.valid()){
+        return Err(ApiError(StatusCode::BAD_REQUEST,"batch requires 1-16 valid reads"));
+    }
+    let mut jobs=tokio::task::JoinSet::new();
+    let n=b.reads.len();
+    for(i,r)in b.reads.into_iter().enumerate(){
+        let a=a.clone();let h=h.clone();
+        jobs.spawn(async move{(i,read(State(a),h,Json(r)).await)});
+    }
+    let mut results=vec![Value::Null;n];
+    while let Some(job)=jobs.join_next().await{
+        let(i,result)=job.map_err(|_|ApiError(StatusCode::INTERNAL_SERVER_ERROR,"batch task failed"))?;
+        results[i]=match result{Ok(Json(v))=>json!({"ok":true,"result":v}),Err(e)=>json!({"ok":false,"status":e.0.as_u16(),"error":e.1})};
+    }
+    Ok(Json(json!({"snapshot_semantics":"independent per query; not a shared snapshot","results":results})))
 }
 #[derive(Deserialize,Serialize)]
 #[serde(deny_unknown_fields)]
@@ -277,8 +318,10 @@ async fn write(State(a):State<Shared>,h:HeaderMap,Json(b):Json<Batch>)->Result<J
 }
 async fn policy(State(a):State<Shared>,h:HeaderMap)->Result<Json<Value>,ApiError>{
     authorize(&a,&h)?;
+    let ad=a.adaptive.lock().unwrap();
     Ok(Json(json!({"workloads":a.policy.lock().unwrap().stats,
-        "admission":"cache on second observation","prefetch_enabled":a.cfg.prefetch_enabled,
+        "admission_threshold":ad.threshold,"shadow_hits":ad.last_hits,"promotions":ad.promotions,"rollbacks":ad.rollbacks,
+        "prefetch_enabled":a.cfg.prefetch_enabled,"predictive_prefetch":a.predictive_prefetch,
         "ttl_ms":a.cfg.ttl.as_millis()})))
 }
 async fn metrics(State(a):State<Shared>,h:HeaderMap)->Result<String,ApiError>{
@@ -306,7 +349,7 @@ mod tests{
     }
     #[test] fn ttl_and_admission(){
         let k=Key(Workload::Degree,1,100); let mut p=Policy::default();
-        assert!(!p.observe(k)); assert!(p.observe(k));
+        assert_eq!(p.observe(k),1); assert_eq!(p.observe(k),2);
         let mut c=Cache::new(10,Duration::ZERO); c.put(k,json!(1),0); assert!(c.get(k,0).is_none());
     }
     #[test] fn only_complete_small_snapshots_cached(){
@@ -315,8 +358,8 @@ mod tests{
         assert!(!cacheable(&json!({"rows":[]})));
     }
     #[test] fn fixed_templates_and_validation(){
-        let mut r=ReadRequest{workload:Workload::TwoHop,src:7,limit:10,consistency:Consistency::Fresh,prefetch:vec![]};
-        assert!(r.valid()); assert_eq!(r.body("cell-0")["parameters"]["src"],7);
+        let mut r=ReadRequest{workload:Workload::TwoHop,src:7,limit:10,consistency:Consistency::Fresh,prefetch:vec![],bookmark:None};
+        assert!(r.valid()); assert_eq!(r.body("cell-0")["parameters"]["src"],7);assert_eq!(r.body("cell-0")["consistency"],"strong");
         r.prefetch.push(8);assert!(!r.valid());r.prefetch.clear();r.limit=501;assert!(!r.valid());
     }
 }
