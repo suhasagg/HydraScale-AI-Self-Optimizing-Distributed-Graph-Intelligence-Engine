@@ -31,11 +31,22 @@ class ReadmeGraphicsTests(unittest.TestCase):
                             self.assertTrue(val.startswith("#"))
 
     def test_animation_assets(self):
-        for name in ("architecture", "query-flow", "learning", "benchmark", "advanced"):
-            with self.subTest(name=name):
-                root = ET.parse(ROOT / "docs" / "images" / (name + ".svg")).getroot()
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+        refs = re.findall(r"!\[[^\]]+\]\((docs/(?:images|animations)/[^)]+\.svg)\)", readme)
+        self.assertGreaterEqual(len(refs), 12)
+        self.assertEqual(len(refs), len(set(refs)))
+        for ref in refs:
+            with self.subTest(ref=ref):
+                root = ET.parse(ROOT / ref).getroot()
                 self.assertEqual(root.tag, NS + "svg")
                 self.assertIsNotNone(root.find(".//" + NS + "animate"))
+                self.assertIsNotNone(root.get("viewBox"))
+                for element in root.iter():
+                    self.assertNotIn(element.tag, {NS + "script", NS + "foreignObject"})
+                    for key, val in element.attrib.items():
+                        self.assertFalse(key.lower().startswith("on"))
+                        if key.endswith("href"):
+                            self.assertTrue(val.startswith("#"))
 
 if __name__ == "__main__":
     unittest.main()
