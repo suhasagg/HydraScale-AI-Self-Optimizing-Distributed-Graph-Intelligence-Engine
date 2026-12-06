@@ -1,0 +1,38 @@
+name: Explicit scale benchmark
+on:
+  workflow_dispatch:
+    inputs:
+      edges:
+        description: Dedicated graph edge target
+        type: choice
+        options: ["100000000", "1000000000"]
+        required: true
+      acknowledge:
+        description: Confirm dedicated graph and approved resource budget
+        type: boolean
+        default: false
+        required: true
+permissions:
+  contents: read
+jobs:
+  scale:
+    if: inputs.acknowledge
+    runs-on: [self-hosted, hydrascale-scale]
+    timeout-minutes: 360
+    environment: hydrascale-scale
+    env:
+      HYDRA_URL: ${{ secrets.HYDRA_URL }}
+      HYDRA_TOKEN: ${{ secrets.HYDRA_TOKEN }}
+      HYDRA_GRAPH: ${{ vars.HYDRA_GRAPH }}
+      HYDRA_NAMESPACE: ${{ vars.HYDRA_NAMESPACE }}
+      HYDRA_CELL: ${{ vars.HYDRA_CELL }}
+      SCALE_EDGES: ${{ inputs.edges }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 bench/scale.py --edges "$SCALE_EDGES" --confirm-dedicated-graph
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scale-results
+          path: results/
+          if-no-files-found: ignore
