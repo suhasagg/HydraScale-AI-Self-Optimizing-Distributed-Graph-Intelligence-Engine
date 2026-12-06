@@ -218,7 +218,7 @@ deploy/kubernetes.yaml      Sample deployment
 .github/workflows/ci.yml    Build, tests and container check
 ```
 
-The 20 primary diagrams are local static SVG assets with explicit intrinsic dimensions, matching viewBox, accessible titles and descriptions, and no JavaScript, external fonts or Mermaid runtime. Original animated SVGs are retained separately.
+The 20 primary diagrams are local static SVG assets with explicit intrinsic dimensions, matching viewBox, accessible titles and descriptions, and no JavaScript, external fonts or Mermaid runtime. Twelve animated SVGs are embedded in the animation gallery; the 20 static diagrams are preserved.
 
 ## Advanced research implementations
 
@@ -266,15 +266,79 @@ python3 bench/scale.py --edges 100000000 --confirm-dedicated-graph
 
 ## Animated diagram gallery
 
-The original animated graphics are preserved. The primary diagrams above remain readable even on viewers that disable SVG animation. Open these local assets directly to view their motion where supported.
+All 12 animations are embedded directly below. The 20 static architecture diagrams above remain available independently of animation support. SVG motion uses native SMIL and does not require JavaScript or external assets. Some viewers disable SVG animation; in that case the labels and arrows remain visible.
 
-| Animated diagram | Original asset |
-| --- | --- |
-| System architecture | [Open animation](docs/images/architecture.svg) |
-| Query execution | [Open animation](docs/images/query-flow.svg) |
-| Adaptive admission | [Open animation](docs/images/learning.svg) |
-| Benchmark pipeline | [Open animation](docs/images/benchmark.svg) |
-| Advanced optimization | [Open animation](docs/images/advanced.svg) |
+### System architecture
+
+![Animated System architecture](docs/images/architecture.svg)
+
+[Open SVG directly](docs/images/architecture.svg)
+
+### Query execution
+
+![Animated Query execution](docs/images/query-flow.svg)
+
+[Open SVG directly](docs/images/query-flow.svg)
+
+### Adaptive admission
+
+![Animated Adaptive admission](docs/images/learning.svg)
+
+[Open SVG directly](docs/images/learning.svg)
+
+### Benchmark pipeline
+
+![Animated Benchmark pipeline](docs/images/benchmark.svg)
+
+[Open SVG directly](docs/images/benchmark.svg)
+
+### Advanced optimization
+
+![Animated Advanced optimization](docs/images/advanced.svg)
+
+[Open SVG directly](docs/images/advanced.svg)
+
+### Graph cache lifecycle
+
+![Animated Graph cache lifecycle](docs/animations/cache-lifecycle.svg)
+
+[Open SVG directly](docs/animations/cache-lifecycle.svg)
+
+### Predictive prefetch
+
+![Animated Predictive prefetch](docs/animations/predictive-prefetch.svg)
+
+[Open SVG directly](docs/animations/predictive-prefetch.svg)
+
+### Policy promotion and rollback
+
+![Animated Policy promotion and rollback](docs/animations/policy-rollback.svg)
+
+[Open SVG directly](docs/animations/policy-rollback.svg)
+
+### Parallel immutable snapshot traversal
+
+![Animated Parallel immutable snapshot traversal](docs/animations/snapshot-traversal.svg)
+
+[Open SVG directly](docs/animations/snapshot-traversal.svg)
+
+### KV-cache-aware context packing
+
+![Animated KV-cache-aware context packing](docs/animations/kv-prefix.svg)
+
+[Open SVG directly](docs/animations/kv-prefix.svg)
+
+### Versioned object cache
+
+![Animated Versioned object cache](docs/animations/object-cache.svg)
+
+[Open SVG directly](docs/animations/object-cache.svg)
+
+### Mutation safety
+
+![Animated Mutation safety](docs/animations/mutation-safety.svg)
+
+[Open SVG directly](docs/animations/mutation-safety.svg)
 
 The original [mutation safety](docs/images/consistency.svg) and [deployment](docs/images/deployment.svg) illustrations also remain available.
 
